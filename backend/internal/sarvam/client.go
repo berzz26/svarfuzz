@@ -186,12 +186,13 @@ type ChatResult struct {
 // ChatComplete calls POST /v2/chat/completions with sarvam-105b.
 func (c *Client) ChatComplete(ctx context.Context, messages []ChatMessage, maxTokens int) (*ChatResult, error) {
 	if maxTokens <= 0 {
-		maxTokens = 1024
+		maxTokens = 2048
 	}
 	payload, err := json.Marshal(map[string]any{
-		"model":      ModelChat105B,
-		"messages":   messages,
-		"max_tokens": maxTokens,
+		"model":            ModelChat105B,
+		"messages":         messages,
+		"max_tokens":       maxTokens,
+		"reasoning_effort": "low",
 	})
 	if err != nil {
 		return nil, err
@@ -228,18 +229,12 @@ func (c *Client) ChatComplete(ctx context.Context, messages []ChatMessage, maxTo
 	var parsed struct {
 		Choices []struct {
 			Message struct {
-				Content          string `json:"content"`
-				ReasoningContent string `json:"reasoning_content"`
+				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(body, &parsed); err == nil && len(parsed.Choices) > 0 {
-		msg := parsed.Choices[0].Message
-		if strings.TrimSpace(msg.Content) != "" {
-			res.Content = strings.TrimSpace(msg.Content)
-		} else {
-			res.Content = strings.TrimSpace(msg.ReasoningContent)
-		}
+		res.Content = strings.TrimSpace(parsed.Choices[0].Message.Content)
 	}
 	return res, nil
 }

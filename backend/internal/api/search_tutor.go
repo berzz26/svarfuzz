@@ -159,7 +159,7 @@ func (s *Server) handleExplainSlide(w http.ResponseWriter, r *http.Request) {
 	chatRes, err := s.client.ChatComplete(r.Context(), []sarvam.ChatMessage{
 		{Role: "system", Content: "You are a sharp, friendly CS tutor for Indian engineering students. Output only the spoken explanation."},
 		{Role: "user", Content: prompt},
-	}, 1024)
+	}, 2048)
 	if err != nil || chatRes.HTTPStatus != http.StatusOK || strings.TrimSpace(chatRes.Content) == "" {
 		writeError(w, http.StatusBadGateway, "failed to generate explanation")
 		return

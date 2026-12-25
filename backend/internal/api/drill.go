@@ -74,7 +74,7 @@ func (s *Server) handleDrillQuestion(w http.ResponseWriter, r *http.Request) {
 	chatRes, err := s.client.ChatComplete(r.Context(), []sarvam.ChatMessage{
 		{Role: "system", Content: "You are a strict CS tutor returning valid JSON only."},
 		{Role: "user", Content: prompt},
-	}, 1024)
+	}, 2048)
 	if err != nil || chatRes.HTTPStatus != http.StatusOK {
 		writeError(w, http.StatusBadGateway, "failed to generate drill question")
 		return
