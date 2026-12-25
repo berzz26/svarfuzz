@@ -31,6 +31,7 @@ func run() error {
 	}
 
 	addr := flag.String("addr", cfg.APIAddr, "HTTP listen address")
+	webDir := flag.String("web-dir", "frontend/dist", "path to built frontend SPA directory (optional)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -49,7 +50,7 @@ func run() error {
 	client := sarvam.NewClient(cfg.BaseURL, cfg.APIKey, sarvam.DefaultHTTPTimeout)
 	pipe := ingest.NewPipeline(client, db, cfg.DataDir)
 
-	srv, err := api.NewServer(cfg, client, db, pipe)
+	srv, err := api.NewServer(cfg, client, db, pipe, *webDir)
 	if err != nil {
 		return err
 	}
@@ -67,7 +68,7 @@ func run() error {
 		_ = httpServer.Shutdown(shutCtx)
 	}()
 
-	fmt.Printf("svarfuzz API server listening on http://%s\n", *addr)
+	fmt.Printf("svarfuzz server listening on http://%s (serving SPA: %v)\n", *addr, srv.ServingSPA())
 	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err
 	}

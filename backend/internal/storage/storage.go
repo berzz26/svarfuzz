@@ -237,6 +237,18 @@ func (db *DB) ListLectures(ctx context.Context) ([]Lecture, error) {
 	return out, rows.Err()
 }
 
+// DeleteLecture removes a lecture row (cascading slides, attempts, and explanations).
+func (db *DB) DeleteLecture(ctx context.Context, id uuid.UUID) (string, error) {
+	var videoPath string
+	err := db.pool.QueryRow(ctx, `
+		DELETE FROM lectures WHERE id = $1 RETURNING video_path
+	`, id).Scan(&videoPath)
+	if err != nil {
+		return "", fmt.Errorf("delete lecture %s: %w", id, err)
+	}
+	return videoPath, nil
+}
+
 // UpsertSlide inserts or updates a slide and its optional 768-dim pgvector embedding.
 func (db *DB) UpsertSlide(ctx context.Context, s Slide, embedding []float32) (int64, error) {
 	var vecParam *string

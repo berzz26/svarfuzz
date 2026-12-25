@@ -49,12 +49,13 @@ type Server struct {
 	pipeline   *ingest.Pipeline
 	broker     *Broker
 	absDataDir string
+	absWebDir  string
 	origins    map[string]bool
 	mux        *http.ServeMux
 }
 
-// NewServer constructs the API server and registers all routes.
-func NewServer(cfg *config.Config, client *sarvam.Client, db *storage.DB, pipe *ingest.Pipeline) (*Server, error) {
+// NewServer constructs the API server, registers all routes, and optionally serves the built SPA from webDir.
+func NewServer(cfg *config.Config, client *sarvam.Client, db *storage.DB, pipe *ingest.Pipeline, webDir string) (*Server, error) {
 	absData, err := filepath.Abs(cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve data dir: %w", err)
@@ -73,6 +74,15 @@ func NewServer(cfg *config.Config, client *sarvam.Client, db *storage.DB, pipe *
 		origins[extra] = true
 	}
 
+	var absWeb string
+	if strings.TrimSpace(webDir) != "" {
+		if candidate, wErr := filepath.Abs(webDir); wErr == nil {
+			if _, statErr := os.Stat(filepath.Join(candidate, "index.html")); statErr == nil {
+				absWeb = candidate
+			}
+		}
+	}
+
 	s := &Server{
 		cfg:        cfg,
 		client:     client,
@@ -80,6 +90,7 @@ func NewServer(cfg *config.Config, client *sarvam.Client, db *storage.DB, pipe *
 		pipeline:   pipe,
 		broker:     NewBroker(),
 		absDataDir: absData,
+		absWebDir:  absWeb,
 		origins:    origins,
 		mux:        http.NewServeMux(),
 	}
@@ -96,6 +107,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/lectures", s.handleListLectures)
 	s.mux.HandleFunc("GET /api/lectures/{id}", s.handleGetLecture)
+	s.mux.HandleFunc("DELETE /api/lectures/{id}", s.handleDeleteLecture)
 	s.mux.HandleFunc("POST /api/lectures/ingest", s.handleIngestLecture)
 	s.mux.HandleFunc("GET /api/lectures/{id}/events", s.handleLectureEvents)
 	s.mux.HandleFunc("GET /api/lectures/{id}/slides", s.handleListSlides)
@@ -109,6 +121,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /media/videos/{id}", s.handleMediaVideo)
 	s.mux.HandleFunc("GET /media/slides/{id}", s.handleMediaSlide)
 	s.mux.HandleFunc("GET /media/audio/{filename}", s.handleMediaAudio)
+
+	if s.absWebDir != "" {
+		s.mux.HandleFunc("GET /", s.handleSPA)
+	}
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {
@@ -122,7 +138,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		if origin != "" && s.origins[origin] {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		}
 		if r.Method == http.MethodOptions {
@@ -161,6 +177,47 @@ func (s *Server) handleGetLecture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, lec)
+}
+
+func (s *Server) handleDeleteLecture(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid lecture id")
+		return
+	}
+	if _, err := s.db.DeleteLecture(r.Context(), id); err != nil {
+		writeError(w, http.StatusNotFound, "lecture not found")
+		return
+	}
+	lecDir := filepath.Join(s.absDataDir, "lectures", id.String())
+	if safeDir, err := resolveInsideDir(s.absDataDir, lecDir); err == nil {
+		_ = os.RemoveAll(safeDir)
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": id.String()})
+}
+
+func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/media/") {
+		http.NotFound(w, r)
+		return
+	}
+	clean := strings.TrimPrefix(filepath.Clean(p), "/")
+	if clean != "" && clean != "." {
+		candidate := filepath.Join(s.absWebDir, clean)
+		if safePath, err := resolveInsideDir(s.absWebDir, candidate); err == nil {
+			if fi, statErr := os.Stat(safePath); statErr == nil && !fi.IsDir() {
+				http.ServeFile(w, r, safePath)
+				return
+			}
+		}
+	}
+	http.ServeFile(w, r, filepath.Join(s.absWebDir, "index.html"))
+}
+
+// ServingSPA reports whether a built frontend index.html is being served on /.
+func (s *Server) ServingSPA() bool {
+	return s.absWebDir != ""
 }
 
 type slideDTO struct {
