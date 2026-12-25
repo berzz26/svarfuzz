@@ -1,0 +1,21 @@
+# Secrets & embargoed strings (NEVER commit)
+.env
+.env.*
+!.env.example
+.embargo
+
+# Local audio cache & generated artifacts
+cache/
+artifacts/
+*.wav
+*.mp3
+*.flac
+*.aac
+*.opus
+*.pcm
+
+# Built binaries
+/svarfuzz
+bin/
+*.test
+*.out
