@@ -101,6 +101,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/lectures/{id}/slides", s.handleListSlides)
 	s.mux.HandleFunc("POST /api/lectures/{id}/search", s.handleSearchLecture)
 	s.mux.HandleFunc("POST /api/slides/{id}/explain", s.handleExplainSlide)
+	s.mux.HandleFunc("POST /api/lectures/{id}/drill/question", s.handleDrillQuestion)
+	s.mux.HandleFunc("POST /api/drill/evaluate", s.handleDrillEvaluate)
+	s.mux.HandleFunc("GET /api/lectures/{id}/drill/attempts", s.handleListDrillAttempts)
 
 	// Media serving (Range-enabled, path-traversal guarded)
 	s.mux.HandleFunc("GET /media/videos/{id}", s.handleMediaVideo)
