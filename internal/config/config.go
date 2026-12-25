@@ -17,6 +17,7 @@ const (
 	DefaultSTTModel    = "saaras:v4"
 	DefaultBaseURL     = "https://api.sarvam.ai"
 	DefaultCacheDir    = "./cache"
+	DefaultDatabaseURL = "postgres://svarfuzz:svarfuzz@127.0.0.1:5435/svarfuzz?sslmode=disable"
 )
 
 // Config holds runtime configuration loaded from environment variables (and optional .env).
@@ -66,6 +67,13 @@ func (c *Config) DisplayModel(rawModel string) string {
 		return PreviewModelLabel
 	}
 	return rawModel
+}
+
+// LoadDatabaseURL returns DATABASE_URL from .env/environment or the local default
+// without requiring SARVAM_API_KEY (used by DB-only commands like migrate and list-runs).
+func LoadDatabaseURL() string {
+	_ = godotenv.Load()
+	return envOrDefault("DATABASE_URL", DefaultDatabaseURL)
 }
 
 func envOrDefault(key, fallback string) string {

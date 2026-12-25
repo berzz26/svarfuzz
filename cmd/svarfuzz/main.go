@@ -2,13 +2,17 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"text/tabwriter"
 
 	"github.com/berzz26/svarfuzz/internal/config"
+	"github.com/berzz26/svarfuzz/internal/ratelimit"
 	"github.com/berzz26/svarfuzz/internal/sarvam"
+	"github.com/berzz26/svarfuzz/internal/storage"
 )
 
 func main() {
@@ -17,10 +21,26 @@ func main() {
 		os.Exit(1)
 	}
 
+	ctx := context.Background()
 	switch os.Args[1] {
 	case "smoke":
-		if err := runSmoke(context.Background()); err != nil {
+		if err := runSmoke(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "smoke failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "migrate":
+		if err := runMigrate(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "migrate failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "list-runs":
+		if err := runListRuns(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "list-runs failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "run":
+		if err := runEval(ctx, os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "run failed: %v\n", err)
 			os.Exit(1)
 		}
 	case "-h", "--help", "help":
@@ -36,9 +56,116 @@ func printUsage() {
 	fmt.Println("svarfuzz — Adversarial Chaos & Telemetry Harness for Sarvam's Preview TTS Model")
 	fmt.Println()
 	fmt.Println("Usage:")
-	fmt.Println("  svarfuzz smoke      Run 4-call connectivity smoke test (Preview REST, Preview Stream, Flash REST, Saaras STT)")
+	fmt.Println("  svarfuzz smoke        Run 4-call connectivity smoke test (Preview REST, Preview Stream, Flash REST, Saaras STT)")
+	fmt.Println("  svarfuzz migrate      Apply PostgreSQL schema migrations (idempotent)")
+	fmt.Println("  svarfuzz list-runs    List recent evaluation runs from PostgreSQL")
+	fmt.Println("  svarfuzz run [flags]  Execute chaos test suites (supports --dry-run, --offline-rescore, budget caps)")
 	fmt.Println()
-	fmt.Println("Upcoming subcommands (Phases 1-4): run, serve, report, list-runs")
+	fmt.Println("Upcoming subcommands (Phase 4): serve, report")
+}
+
+func runMigrate(ctx context.Context) error {
+	dbURL := config.LoadDatabaseURL()
+	db, err := storage.Open(ctx, dbURL)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	applied, err := db.Migrate(ctx)
+	if err != nil {
+		return err
+	}
+	if len(applied) == 0 {
+		fmt.Println("migrations: already up to date")
+		return nil
+	}
+	for _, name := range applied {
+		fmt.Printf("applied migration: %s\n", name)
+	}
+	return nil
+}
+
+func runListRuns(ctx context.Context) error {
+	dbURL := config.LoadDatabaseURL()
+	db, err := storage.Open(ctx, dbURL)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	runs, err := db.ListRuns(ctx, 20)
+	if err != nil {
+		return err
+	}
+	if len(runs) == 0 {
+		fmt.Println("No runs recorded yet.")
+		return nil
+	}
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tNAME\tSUITES\tMODEL\tSTATUS\tREQS\tCACHE_HITS\tCHARS\tSTARTED_AT")
+	for _, r := range runs {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%s\n",
+			r.ID, r.Name, r.SuiteList, r.ModelLabel, r.Status,
+			r.TotalRequests, r.CacheHits, r.TotalChars, r.StartedAt.Format("2006-01-02 15:04:05Z"))
+	}
+	return w.Flush()
+}
+
+func runEval(_ context.Context, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	suite := fs.String("suite", "all", "suite to execute (all, or comma-separated list)")
+	name := fs.String("name", "", "optional human-readable run name")
+	maxRequests := fs.Int64("max-requests", ratelimit.DefaultMaxRequests, "hard stop after N live API requests")
+	maxChars := fs.Int64("max-chars", ratelimit.DefaultMaxChars, "hard stop after N live TTS characters")
+	rps := fs.Float64("rps", ratelimit.DefaultRPS, "token-bucket requests per second")
+	concurrency := fs.Int("concurrency", 1, "number of concurrent workers")
+	dryRun := fs.Bool("dry-run", false, "print plan and exit with 0 API calls")
+	offlineRescore := fs.Bool("offline-rescore", false, "re-score cached audio only (0 API credits)")
+	noCache := fs.Bool("no-cache", false, "bypass local SHA-256 disk cache")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *maxRequests <= 0 {
+		return fmt.Errorf("--max-requests must be > 0")
+	}
+	if *maxChars <= 0 {
+		return fmt.Errorf("--max-chars must be > 0")
+	}
+	if *rps <= 0 {
+		return fmt.Errorf("--rps must be > 0")
+	}
+	if *concurrency <= 0 || *concurrency > 16 {
+		return fmt.Errorf("--concurrency must be between 1 and 16")
+	}
+
+	runName := *name
+	if runName == "" {
+		runName = "run-" + *suite
+	}
+
+	fmt.Println("=== svarfuzz Run Configuration ===")
+	fmt.Printf("  model_label     : %s\n", config.PreviewModelLabel)
+	fmt.Printf("  run_name        : %s\n", runName)
+	fmt.Printf("  suite           : %s\n", *suite)
+	fmt.Printf("  max_requests    : %d\n", *maxRequests)
+	fmt.Printf("  max_chars       : %d\n", *maxChars)
+	fmt.Printf("  rps             : %.2f\n", *rps)
+	fmt.Printf("  concurrency     : %d\n", *concurrency)
+	fmt.Printf("  dry_run         : %v\n", *dryRun)
+	fmt.Printf("  offline_rescore : %v\n", *offlineRescore)
+	fmt.Printf("  no_cache        : %v\n", *noCache)
+	fmt.Println()
+
+	if *dryRun {
+		fmt.Println("dry-run: 0 live API calls sent.")
+		fmt.Println("note: chaos test suites (Suites 1-6) will be registered in Phases 2-4.")
+		return nil
+	}
+
+	return fmt.Errorf("no test suites registered yet (Suites 1-6 will be wired in Phases 2-4; use --dry-run to verify config)")
 }
 
 func runSmoke(ctx context.Context) error {
