@@ -69,7 +69,11 @@ func run(ctx context.Context) error {
 		"recall_grade": {
 			Type:         "choice",
 			Instructions: "How accurately did the student recall the slide concept?",
-			Options:      []string{"Mastered", "Partial", "Missed"},
+			Criteria: map[string]string{
+				"mastered": "Explained both the deadlock cycle condition and consistent global lock ordering prevention.",
+				"partial":  "Explained the deadlock cycle condition but missed the lock ordering prevention strategy.",
+				"missed":   "Incorrect or unrelated explanation of mutex deadlocks.",
+			},
 		},
 		"needs_review": {
 			Type:         "noul",
@@ -96,7 +100,7 @@ func run(ctx context.Context) error {
 	chatRes, err := client.ChatComplete(ctx, []sarvam.ChatMessage{
 		{Role: "system", Content: "You are a concise CS tutor for Indian students. Reply in Hinglish keeping English technical terms intact."},
 		{Role: "user", Content: "Explain a Go mutex deadlock in 2 short sentences."},
-	}, 220)
+	}, 1024)
 	if err != nil {
 		fmt.Printf("      ERROR: %v\n", err)
 	} else {

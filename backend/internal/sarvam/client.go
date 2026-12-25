@@ -1,6 +1,7 @@
 package sarvam
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -11,6 +12,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -105,11 +109,12 @@ func (c *Client) Embed(ctx context.Context, texts []string) (vectors [][]float32
 // --- 2. Sarvam Prism Decisions API (POST /v2/systemone) ---
 
 // PrismQuestion defines a typed System-1 decision question for sarvam-prism.
+// For type "choice", Criteria maps option_id -> condition description.
 type PrismQuestion struct {
-	Type         string   `json:"type"` // "noul", "choice", or "score"
-	Instructions string   `json:"instructions"`
-	Options      []string `json:"options,omitempty"`
-	Levels       int      `json:"levels,omitempty"`
+	Type         string            `json:"type"` // "noul", "choice", or "score"
+	Instructions string            `json:"instructions"`
+	Criteria     map[string]string `json:"criteria,omitempty"`
+	Levels       int               `json:"levels,omitempty"`
 }
 
 // PrismResult holds the raw response and timing from POST /v2/systemone.
@@ -181,7 +186,7 @@ type ChatResult struct {
 // ChatComplete calls POST /v2/chat/completions with sarvam-105b.
 func (c *Client) ChatComplete(ctx context.Context, messages []ChatMessage, maxTokens int) (*ChatResult, error) {
 	if maxTokens <= 0 {
-		maxTokens = 512
+		maxTokens = 1024
 	}
 	payload, err := json.Marshal(map[string]any{
 		"model":      ModelChat105B,
@@ -223,12 +228,18 @@ func (c *Client) ChatComplete(ctx context.Context, messages []ChatMessage, maxTo
 	var parsed struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(body, &parsed); err == nil && len(parsed.Choices) > 0 {
-		res.Content = parsed.Choices[0].Message.Content
+		msg := parsed.Choices[0].Message
+		if strings.TrimSpace(msg.Content) != "" {
+			res.Content = strings.TrimSpace(msg.Content)
+		} else {
+			res.Content = strings.TrimSpace(msg.ReasoningContent)
+		}
 	}
 	return res, nil
 }
@@ -343,6 +354,183 @@ func (c *Client) GetDocAIStatus(ctx context.Context, jobID string) (*DocAIJobRes
 		res.Status = parsed.Status
 	}
 	return res, nil
+}
+
+// GetDocAIDownloadURL fetches the presigned ZIP download URL for a completed parse job.
+func (c *Client) GetDocAIDownloadURL(ctx context.Context, jobID string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/doc-ai/v1/job/"+jobID+"/download-url", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("api-subscription-key", c.apiKey)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download-url HTTP %d: %s", resp.StatusCode, truncate(string(body), 512))
+	}
+
+	var parsed struct {
+		DownloadURL string `json:"download_url"`
+		URL         string `json:"url"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", fmt.Errorf("decode download-url json: %w", err)
+	}
+	if parsed.DownloadURL != "" {
+		return parsed.DownloadURL, nil
+	}
+	if parsed.URL != "" {
+		return parsed.URL, nil
+	}
+	return "", fmt.Errorf("download-url response missing URL: %s", truncate(string(body), 512))
+}
+
+// ParsePDFAndExtractPages submits a multi-page PDF to Sarvam Vision Doc AI, polls until
+// completion, downloads the result ZIP, and returns extracted Markdown per page.
+func (c *Client) ParsePDFAndExtractPages(ctx context.Context, pdfBytes []byte, filename, lang string) ([]string, string, error) {
+	job, err := c.SubmitDocAI(ctx, pdfBytes, filename, lang, "md")
+	if err != nil {
+		return nil, "", fmt.Errorf("submit doc-ai: %w", err)
+	}
+	if job.HTTPStatus != http.StatusOK && job.HTTPStatus != http.StatusCreated && job.HTTPStatus != http.StatusAccepted {
+		return nil, job.JobID, fmt.Errorf("doc-ai submit HTTP %d: %s", job.HTTPStatus, job.RawBody)
+	}
+	if job.JobID == "" {
+		return nil, "", fmt.Errorf("doc-ai submit missing job_id: %s", job.RawBody)
+	}
+
+	pollDeadline := time.Now().Add(120 * time.Second)
+	status := job.Status
+	for {
+		if status == "completed" || status == "partially_completed" {
+			break
+		}
+		if status == "failed" || status == "rejected" {
+			return nil, job.JobID, fmt.Errorf("doc-ai job %s ended with status %s", job.JobID, status)
+		}
+		if time.Now().After(pollDeadline) {
+			return nil, job.JobID, fmt.Errorf("doc-ai job %s timed out (last status=%s)", job.JobID, status)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, job.JobID, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+		st, err := c.GetDocAIStatus(ctx, job.JobID)
+		if err != nil {
+			return nil, job.JobID, fmt.Errorf("poll doc-ai status: %w", err)
+		}
+		status = st.Status
+	}
+
+	dlURL, err := c.GetDocAIDownloadURL(ctx, job.JobID)
+	if err != nil {
+		return nil, job.JobID, err
+	}
+
+	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return nil, job.JobID, err
+	}
+	dlResp, err := c.httpClient.Do(dlReq)
+	if err != nil {
+		return nil, job.JobID, fmt.Errorf("download doc-ai zip: %w", err)
+	}
+	defer dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		return nil, job.JobID, fmt.Errorf("download doc-ai zip HTTP %d", dlResp.StatusCode)
+	}
+	zipBytes, err := io.ReadAll(dlResp.Body)
+	if err != nil {
+		return nil, job.JobID, fmt.Errorf("read doc-ai zip: %w", err)
+	}
+
+	pages, err := extractMarkdownPagesFromZIP(zipBytes)
+	if err != nil {
+		return nil, job.JobID, err
+	}
+	return pages, job.JobID, nil
+}
+
+var pageNumRe = regexp.MustCompile(`(\d+)`)
+
+func extractMarkdownPagesFromZIP(zipBytes []byte) ([]string, error) {
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		return nil, fmt.Errorf("open doc-ai zip: %w", err)
+	}
+
+	type mdFile struct {
+		name    string
+		pageNum int
+		content string
+	}
+	var perPage []mdFile
+	var combined string
+
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(f.Name), ".md") {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		b, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			continue
+		}
+		text := strings.TrimSpace(string(b))
+		base := strings.ToLower(filepath.Base(f.Name))
+		if strings.Contains(base, "page") {
+			num := 0
+			if m := pageNumRe.FindStringSubmatch(base); len(m) == 2 {
+				num, _ = strconv.Atoi(m[1])
+			}
+			perPage = append(perPage, mdFile{name: f.Name, pageNum: num, content: text})
+		} else if len(text) > len(combined) {
+			combined = text
+		}
+	}
+
+	if len(perPage) > 0 {
+		sort.Slice(perPage, func(i, j int) bool {
+			if perPage[i].pageNum != perPage[j].pageNum {
+				return perPage[i].pageNum < perPage[j].pageNum
+			}
+			return perPage[i].name < perPage[j].name
+		})
+		out := make([]string, len(perPage))
+		for i, p := range perPage {
+			out[i] = p.content
+		}
+		return out, nil
+	}
+
+	if combined == "" {
+		return nil, nil
+	}
+	// Split combined markdown on explicit page markers or horizontal rules if present.
+	parts := regexp.MustCompile(`(?m)^(?:<!--\s*page[^>]*-->|-{3,})\s*$`).Split(combined, -1)
+	var out []string
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return []string{combined}, nil
+	}
+	return out, nil
 }
 
 // --- 5. Bulbul v4 Flash TTS (POST /text-to-speech) ---
