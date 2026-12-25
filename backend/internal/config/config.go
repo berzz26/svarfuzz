@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/joho/godotenv"
@@ -25,11 +26,9 @@ type Config struct {
 	APIAddr     string
 }
 
-// Load reads .env (from cwd or parent dir) and validates required values.
+// Load reads .env (walking up from cwd to find repo root) and validates required values.
 func Load() (*Config, error) {
-	// Support running from either repo root or backend/.
-	_ = godotenv.Load(".env")
-	_ = godotenv.Load("../.env")
+	loadDotEnv()
 
 	cfg := &Config{
 		APIKey:      strings.TrimSpace(os.Getenv("SARVAM_API_KEY")),
@@ -50,9 +49,29 @@ func Load() (*Config, error) {
 
 // LoadDatabaseURL returns DATABASE_URL without requiring SARVAM_API_KEY.
 func LoadDatabaseURL() string {
-	_ = godotenv.Load(".env")
-	_ = godotenv.Load("../.env")
+	loadDotEnv()
 	return envOrDefault("DATABASE_URL", DefaultDatabaseURL)
+}
+
+func loadDotEnv() {
+	dir, err := os.Getwd()
+	if err != nil {
+		_ = godotenv.Load(".env")
+		_ = godotenv.Load("../.env")
+		return
+	}
+	for {
+		envPath := filepath.Join(dir, ".env")
+		if _, err := os.Stat(envPath); err == nil {
+			_ = godotenv.Load(envPath)
+			return
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return
+		}
+		dir = parent
+	}
 }
 
 func envOrDefault(key, fallback string) string {

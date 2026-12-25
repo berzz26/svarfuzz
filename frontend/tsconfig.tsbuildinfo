@@ -1,0 +1,13 @@
+{
+    "root": [
+        "./src/App.tsx",
+        "./src/main.tsx",
+        "./src/components/GlyphWaveCanvas.tsx",
+        "./src/components/IngestBar.tsx",
+        "./src/components/LectureLibrary.tsx",
+        "./src/components/LectureStudio.tsx",
+        "./src/components/VoiceDrillPanel.tsx",
+        "./src/lib/api.ts"
+    ],
+    "version": "5.9.3"
+}
