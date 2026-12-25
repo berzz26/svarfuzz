@@ -1,0 +1,26 @@
+# Isolated local PostgreSQL for svarfuzz (kepler single-machine setup).
+# Bound strictly to 127.0.0.1:5435 to avoid existing Postgres containers on 5432/5433.
+# TODO(security): use secret management and mTLS if deployed beyond localhost.
+
+services:
+  svarfuzz-postgres:
+    image: postgres:16-alpine
+    container_name: svarfuzz-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: svarfuzz
+      POSTGRES_PASSWORD: svarfuzz
+      POSTGRES_DB: svarfuzz
+    ports:
+      - "127.0.0.1:5435:5432"
+    mem_limit: 256m
+    volumes:
+      - svarfuzz_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U svarfuzz -d svarfuzz"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  svarfuzz_pgdata:
