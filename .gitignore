@@ -5,8 +5,8 @@
 .embargo
 
 # Local audio cache & generated artifacts
-cache/
-artifacts/
+/cache/
+/artifacts/
 *.wav
 *.mp3
 *.flac
