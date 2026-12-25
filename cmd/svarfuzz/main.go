@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/berzz26/svarfuzz/internal/cache"
 	"github.com/berzz26/svarfuzz/internal/config"
@@ -15,6 +18,8 @@ import (
 	"github.com/berzz26/svarfuzz/internal/sarvam"
 	"github.com/berzz26/svarfuzz/internal/storage"
 	"github.com/berzz26/svarfuzz/internal/suites"
+	"github.com/berzz26/svarfuzz/internal/web"
+	"github.com/google/uuid"
 )
 
 func main() {
@@ -45,6 +50,16 @@ func main() {
 			fmt.Fprintf(os.Stderr, "run failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "inspect":
+		if err := runInspect(ctx, os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "inspect failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "serve":
+		if err := runServe(ctx, os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "serve failed: %v\n", err)
+			os.Exit(1)
+		}
 	case "-h", "--help", "help":
 		printUsage()
 	default:
@@ -61,9 +76,11 @@ func printUsage() {
 	fmt.Println("  svarfuzz smoke        Run 4-call connectivity smoke test (Preview REST, Preview Stream, Flash REST, Saaras STT)")
 	fmt.Println("  svarfuzz migrate      Apply PostgreSQL schema migrations (idempotent)")
 	fmt.Println("  svarfuzz list-runs    List recent evaluation runs from PostgreSQL")
-	fmt.Println("  svarfuzz run [flags]  Execute chaos test suites (suite1, suite5, all)")
+	fmt.Println("  svarfuzz run [flags]      Execute chaos test suites (suite1, suite5, all)")
+	fmt.Println("  svarfuzz inspect [flags]  Print a terminal breakdown of a run's results")
+	fmt.Println("  svarfuzz serve [flags]    Launch the Audio Bug Explorer web UI (default http://127.0.0.1:8080)")
 	fmt.Println()
-	fmt.Println("Upcoming subcommands (Phase 4): serve, report")
+	fmt.Println("Upcoming subcommand (Phase 4): report")
 }
 
 func runMigrate(ctx context.Context) error {
@@ -238,6 +255,116 @@ func runEval(ctx context.Context, args []string) error {
 	fmt.Printf("  live_requests   : %d (cache_hits=%d, live_chars=%d)\n", res.LiveRequests, res.CacheHits, res.LiveChars)
 	fmt.Printf("  findings        : tag_leaks=%d warnings=%d clipping=%d\n", res.TagLeaks, res.WarningsCount, res.ClipCount)
 	return nil
+}
+
+func runInspect(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	rawRunID := fs.String("run-id", "", "UUID of run to inspect (defaults to latest)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	db, err := storage.Open(ctx, config.LoadDatabaseURL())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	var run *storage.EvalRun
+	if *rawRunID != "" {
+		id, err := uuid.Parse(*rawRunID)
+		if err != nil {
+			return fmt.Errorf("invalid --run-id: %w", err)
+		}
+		run, err = db.GetRun(ctx, id)
+		if err != nil {
+			return err
+		}
+	} else {
+		run, err = db.GetLatestRun(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if run == nil {
+		fmt.Println("No runs recorded yet.")
+		return nil
+	}
+
+	results, err := db.ListResults(ctx, storage.ResultFilter{RunID: run.ID})
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("Run: %s (%s) | status=%s | total=%d\n\n", run.Name, run.ID, run.Status, len(results))
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "CASE_ID\tHTTP\tLAT\tDUR\tRTF\tMEAN_DB\tMAX_DB\tFLAGS\tTRANSCRIPT")
+	for _, r := range results {
+		meanStr, maxStr := "-", "-"
+		if r.MeanDB != nil {
+			meanStr = fmt.Sprintf("%.1f", *r.MeanDB)
+		}
+		if r.MaxDB != nil {
+			maxStr = fmt.Sprintf("%.1f", *r.MaxDB)
+		}
+		var flags []string
+		if r.TagLeakDetected {
+			flags = append(flags, "LEAK")
+		}
+		var warns []string
+		if json.Unmarshal(r.WarningsJSON, &warns) == nil && len(warns) > 0 {
+			flags = append(flags, fmt.Sprintf("WARN(%d)", len(warns)))
+		}
+		if r.ClippingDetected {
+			flags = append(flags, "CLIP")
+		}
+		flagStr := "-"
+		if len(flags) > 0 {
+			flagStr = strings.Join(flags, ",")
+		}
+		tr := strings.TrimSpace(r.TranscriptText)
+		if len([]rune(tr)) > 42 {
+			tr = string([]rune(tr)[:42]) + "..."
+		}
+		fmt.Fprintf(w, "%s\t%d\t%dms\t%dms\t%.2f\t%s\t%s\t%s\t%s\n",
+			r.TestCaseID, r.HTTPStatus, r.LatencyMS, r.AudioDurationMS, r.RTF, meanStr, maxStr, flagStr, tr)
+	}
+	return w.Flush()
+}
+
+func runServe(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:8080", "listen address (default localhost-only)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	db, err := storage.Open(ctx, config.LoadDatabaseURL())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	cacheDir := os.Getenv("SVARFUZZ_CACHE_DIR")
+	if cacheDir == "" {
+		cacheDir = config.DefaultCacheDir
+	}
+
+	srv, err := web.NewServer(db, cacheDir)
+	if err != nil {
+		return err
+	}
+
+	httpServer := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	fmt.Printf("svarfuzz Audio Bug Explorer listening on http://%s\n", *addr)
+	fmt.Printf("  Overview       : http://%s/\n", *addr)
+	fmt.Printf("  Audio Explorer : http://%s/clips\n", *addr)
+	return httpServer.ListenAndServe()
 }
 
 func runSmoke(ctx context.Context) error {
