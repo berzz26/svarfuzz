@@ -97,6 +97,31 @@ type AudioWindow struct {
 	MaxDB       float64 `json:"max_db"`
 }
 
+// ResultFilter specifies optional filters for listing eval results.
+type ResultFilter struct {
+	RunID        uuid.UUID
+	Suite        string
+	Category     string
+	LanguageCode string
+	LeaksOnly    bool
+	WarningsOnly bool
+	ClippingOnly bool
+	ErrorsOnly   bool
+}
+
+// ResultWithCase joins an eval_results row with its parent test_cases metadata.
+type ResultWithCase struct {
+	EvalResult
+	Suite        string          `json:"suite"`
+	Category     string          `json:"category"`
+	LanguageCode string          `json:"language_code"`
+	Speaker      string          `json:"speaker"`
+	InputText    string          `json:"input_text"`
+	ExpectedText string          `json:"expected_text"`
+	TagsJSON     json.RawMessage `json:"tags_json"`
+	MetadataJSON json.RawMessage `json:"metadata_json"`
+}
+
 // Open connects to PostgreSQL and verifies connectivity with Ping.
 func Open(ctx context.Context, databaseURL string) (*DB, error) {
 	pool, err := pgxpool.New(ctx, databaseURL)
@@ -326,6 +351,146 @@ func (db *DB) ListRuns(ctx context.Context, limit int) ([]EvalRun, error) {
 		runs = append(runs, r)
 	}
 	return runs, rows.Err()
+}
+
+// GetRun returns a single eval_runs row by ID.
+func (db *DB) GetRun(ctx context.Context, runID uuid.UUID) (*EvalRun, error) {
+	var r EvalRun
+	err := db.pool.QueryRow(ctx, `
+		SELECT id, name, suite_list, model_label, endpoint_mode, git_sha, config_json,
+		       status, total_requests, cache_hits, total_chars, started_at, finished_at
+		FROM eval_runs
+		WHERE id = $1
+	`, runID).Scan(
+		&r.ID, &r.Name, &r.SuiteList, &r.ModelLabel, &r.EndpointMode, &r.GitSHA,
+		&r.ConfigJSON, &r.Status, &r.TotalRequests, &r.CacheHits, &r.TotalChars,
+		&r.StartedAt, &r.FinishedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get eval_run %s: %w", runID, err)
+	}
+	return &r, nil
+}
+
+// GetLatestRun returns the most recently started eval_run, or nil if none exist.
+func (db *DB) GetLatestRun(ctx context.Context) (*EvalRun, error) {
+	runs, err := db.ListRuns(ctx, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(runs) == 0 {
+		return nil, nil
+	}
+	return &runs[0], nil
+}
+
+// ListResults returns eval_results joined with test_cases matching the parameterized filter.
+func (db *DB) ListResults(ctx context.Context, f ResultFilter) ([]ResultWithCase, error) {
+	rows, err := db.pool.Query(ctx, `
+		SELECT er.id, er.run_id, er.test_case_id, er.take_index, er.model_role, er.endpoint,
+		       er.request_id, er.http_status, er.latency_ms, er.ttft_ms, er.chunk_count,
+		       er.chunk_jitter_ms, er.audio_duration_ms, er.rtf, er.warnings_json,
+		       er.error_body, er.retry_after_sec, er.cache_hit, er.audio_sha256, er.audio_path,
+		       er.decoded_ok, er.decoded_codec, er.decoded_sample_rate, er.transcript_text,
+		       er.wer, er.cer, er.tag_leak_detected, er.leaked_terms_json,
+		       er.mean_db, er.max_db, er.clipping_detected, er.extra_metrics_json,
+		       tc.suite, tc.category, tc.language_code, tc.speaker, tc.input_text,
+		       tc.expected_text, tc.tags_json, tc.metadata_json
+		FROM eval_results er
+		JOIN test_cases tc ON tc.id = er.test_case_id
+		WHERE er.run_id = $1
+		  AND ($2 = '' OR tc.suite = $2)
+		  AND ($3 = '' OR tc.category = $3)
+		  AND ($4 = '' OR tc.language_code = $4)
+		  AND (NOT $5 OR er.tag_leak_detected = TRUE)
+		  AND (NOT $6 OR (jsonb_typeof(er.warnings_json) = 'array' AND jsonb_array_length(er.warnings_json) > 0))
+		  AND (NOT $7 OR er.clipping_detected = TRUE)
+		  AND (NOT $8 OR er.http_status <> 200)
+		ORDER BY tc.suite, er.test_case_id, er.take_index
+	`, f.RunID, f.Suite, f.Category, f.LanguageCode, f.LeaksOnly, f.WarningsOnly, f.ClippingOnly, f.ErrorsOnly)
+	if err != nil {
+		return nil, fmt.Errorf("list eval_results: %w", err)
+	}
+	defer rows.Close()
+
+	var out []ResultWithCase
+	for rows.Next() {
+		var r ResultWithCase
+		if err := rows.Scan(
+			&r.ID, &r.RunID, &r.TestCaseID, &r.TakeIndex, &r.ModelRole, &r.Endpoint,
+			&r.RequestID, &r.HTTPStatus, &r.LatencyMS, &r.TTFTMS, &r.ChunkCount,
+			&r.ChunkJitterMS, &r.AudioDurationMS, &r.RTF, &r.WarningsJSON,
+			&r.ErrorBody, &r.RetryAfterSec, &r.CacheHit, &r.AudioSHA256, &r.AudioPath,
+			&r.DecodedOK, &r.DecodedCodec, &r.DecodedSampleRate, &r.TranscriptText,
+			&r.WER, &r.CER, &r.TagLeakDetected, &r.LeakedTermsJSON,
+			&r.MeanDB, &r.MaxDB, &r.ClippingDetected, &r.ExtraMetricsJSON,
+			&r.Suite, &r.Category, &r.LanguageCode, &r.Speaker, &r.InputText,
+			&r.ExpectedText, &r.TagsJSON, &r.MetadataJSON,
+		); err != nil {
+			return nil, fmt.Errorf("scan result_with_case: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// GetResultByID fetches a single eval_result joined with its test_case metadata.
+func (db *DB) GetResultByID(ctx context.Context, id int64) (*ResultWithCase, error) {
+	var r ResultWithCase
+	err := db.pool.QueryRow(ctx, `
+		SELECT er.id, er.run_id, er.test_case_id, er.take_index, er.model_role, er.endpoint,
+		       er.request_id, er.http_status, er.latency_ms, er.ttft_ms, er.chunk_count,
+		       er.chunk_jitter_ms, er.audio_duration_ms, er.rtf, er.warnings_json,
+		       er.error_body, er.retry_after_sec, er.cache_hit, er.audio_sha256, er.audio_path,
+		       er.decoded_ok, er.decoded_codec, er.decoded_sample_rate, er.transcript_text,
+		       er.wer, er.cer, er.tag_leak_detected, er.leaked_terms_json,
+		       er.mean_db, er.max_db, er.clipping_detected, er.extra_metrics_json,
+		       tc.suite, tc.category, tc.language_code, tc.speaker, tc.input_text,
+		       tc.expected_text, tc.tags_json, tc.metadata_json
+		FROM eval_results er
+		JOIN test_cases tc ON tc.id = er.test_case_id
+		WHERE er.id = $1
+	`, id).Scan(
+		&r.ID, &r.RunID, &r.TestCaseID, &r.TakeIndex, &r.ModelRole, &r.Endpoint,
+		&r.RequestID, &r.HTTPStatus, &r.LatencyMS, &r.TTFTMS, &r.ChunkCount,
+		&r.ChunkJitterMS, &r.AudioDurationMS, &r.RTF, &r.WarningsJSON,
+		&r.ErrorBody, &r.RetryAfterSec, &r.CacheHit, &r.AudioSHA256, &r.AudioPath,
+		&r.DecodedOK, &r.DecodedCodec, &r.DecodedSampleRate, &r.TranscriptText,
+		&r.WER, &r.CER, &r.TagLeakDetected, &r.LeakedTermsJSON,
+		&r.MeanDB, &r.MaxDB, &r.ClippingDetected, &r.ExtraMetricsJSON,
+		&r.Suite, &r.Category, &r.LanguageCode, &r.Speaker, &r.InputText,
+		&r.ExpectedText, &r.TagsJSON, &r.MetadataJSON,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get eval_result %d: %w", id, err)
+	}
+	return &r, nil
+}
+
+// GetAudioWindowsForRun returns all windowed loudness measurements for a run grouped by result_id.
+func (db *DB) GetAudioWindowsForRun(ctx context.Context, runID uuid.UUID) (map[int64][]AudioWindow, error) {
+	rows, err := db.pool.Query(ctx, `
+		SELECT aw.result_id, aw.window_index, aw.start_ms, aw.end_ms, aw.mean_db, aw.max_db
+		FROM audio_windows aw
+		JOIN eval_results er ON er.id = aw.result_id
+		WHERE er.run_id = $1
+		ORDER BY aw.result_id, aw.window_index
+	`, runID)
+	if err != nil {
+		return nil, fmt.Errorf("query audio_windows for run: %w", err)
+	}
+	defer rows.Close()
+
+	grouped := make(map[int64][]AudioWindow)
+	for rows.Next() {
+		var resultID int64
+		var w AudioWindow
+		if err := rows.Scan(&resultID, &w.WindowIndex, &w.StartMS, &w.EndMS, &w.MeanDB, &w.MaxDB); err != nil {
+			return nil, fmt.Errorf("scan audio_window: %w", err)
+		}
+		grouped[resultID] = append(grouped[resultID], w)
+	}
+	return grouped, rows.Err()
 }
 
 func defaultJSON(raw json.RawMessage, fallback string) json.RawMessage {
