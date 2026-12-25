@@ -91,9 +91,18 @@ func DetectTagLeak(expectedText, transcript string) (leaked bool, leakedTerms []
 	}
 
 	found := make(map[string]bool)
-	for _, w := range strings.Fields(Normalize(transcript)) {
+	normExpected := Normalize(expectedText)
+	normTranscript := Normalize(transcript)
+	for _, w := range strings.Fields(normTranscript) {
 		if tagLeakVocab[w] && !expectedSet[w] {
 			found[w] = true
+		}
+	}
+
+	// Detect multi-word spoken markup phrases (e.g., HTML <b> or SSML <break> read aloud).
+	for _, phrase := range []string{"less than", "greater than"} {
+		if strings.Contains(normTranscript, phrase) && !strings.Contains(normExpected, phrase) {
+			found[phrase] = true
 		}
 	}
 

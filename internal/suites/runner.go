@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -281,13 +282,14 @@ func (r *Runner) Execute(parentCtx context.Context, opts RunOptions) (*RunSummar
 				if res.TagLeakDetected {
 					tagLeaks.Add(1)
 				}
-				if len(res.WarningsJSON) > 2 { // not "[]"
+				if len(res.WarningsJSON) > 2 && string(res.WarningsJSON) != "null" {
 					warningsCnt.Add(1)
 				}
 				if res.ClippingDetected {
 					clipCnt.Add(1)
 				}
-				completed.Add(1)
+				done := completed.Add(1)
+				printCaseProgress(done, int64(len(allCases)), c, res, wasCacheHit)
 			}
 		}()
 	}
@@ -408,7 +410,12 @@ func (r *Runner) processCase(
 		audioPath = savedPath
 	}
 
-	warningsJSON, _ := json.Marshal(meta.Warnings)
+	var warningsJSON json.RawMessage
+	if len(meta.Warnings) == 0 {
+		warningsJSON = json.RawMessage("[]")
+	} else {
+		warningsJSON, _ = json.Marshal(meta.Warnings)
+	}
 	res := storage.EvalResult{
 		RunID:         runID,
 		TestCaseID:    c.ID,
@@ -422,7 +429,7 @@ func (r *Runner) processCase(
 		ChunkCount:    meta.ChunkCount,
 		ChunkJitterMS: meta.ChunkJitterMS,
 		WarningsJSON:  warningsJSON,
-		ErrorBody:     meta.ErrorBody,
+		ErrorBody:     r.sanitizeEmbargo(meta.ErrorBody),
 		RetryAfterSec: meta.RetryAfterSec,
 		CacheHit:      ttsHit,
 		AudioSHA256:   meta.AudioSHA256,
@@ -527,4 +534,62 @@ func (r *Runner) processCase(
 		}
 	}
 	return &res, ttsHit, false, nil
+}
+
+func (r *Runner) sanitizeEmbargo(s string) string {
+	if s == "" {
+		return ""
+	}
+	secretModel := ""
+	if r.cfg != nil && r.cfg.PreviewTTSModel != "" {
+		secretModel = r.cfg.PreviewTTSModel
+	} else {
+		secretModel = strings.TrimSpace(os.Getenv("SARVAM_TTS_PREVIEW_MODEL"))
+	}
+	if secretModel == "" {
+		return s
+	}
+	lower := strings.ToLower(s)
+	needle := strings.ToLower(secretModel)
+	if !strings.Contains(lower, needle) {
+		return s
+	}
+	var out strings.Builder
+	idx := 0
+	for {
+		pos := strings.Index(lower[idx:], needle)
+		if pos < 0 {
+			out.WriteString(s[idx:])
+			break
+		}
+		out.WriteString(s[idx : idx+pos])
+		out.WriteString(config.PreviewModelLabel)
+		idx += pos + len(needle)
+	}
+	return out.String()
+}
+
+func printCaseProgress(done, total int64, c Case, res *storage.EvalResult, cacheHit bool) {
+	var flags []string
+	if cacheHit {
+		flags = append(flags, "CACHE")
+	}
+	if res.TagLeakDetected {
+		flags = append(flags, "LEAK:"+string(res.LeakedTermsJSON))
+	}
+	if len(res.WarningsJSON) > 2 && string(res.WarningsJSON) != "null" {
+		flags = append(flags, "WARN")
+	}
+	if res.ClippingDetected && res.MaxDB != nil {
+		flags = append(flags, fmt.Sprintf("CLIP(%.1fdB)", *res.MaxDB))
+	}
+	if res.HTTPStatus != 200 {
+		flags = append(flags, fmt.Sprintf("HTTP_%d", res.HTTPStatus))
+	}
+	flagStr := "OK"
+	if len(flags) > 0 {
+		flagStr = strings.Join(flags, " ")
+	}
+	fmt.Printf("  [%02d/%02d] %s/%s | %dms | dur=%dms | %s\n",
+		done, total, c.Suite, c.ID, res.LatencyMS, res.AudioDurationMS, flagStr)
 }

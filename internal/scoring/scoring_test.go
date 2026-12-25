@@ -46,6 +46,16 @@ func TestDetectTagLeak(t *testing.T) {
 		t.Fatalf("expected angery leak, got leaked=%v terms=%v", leaked, terms)
 	}
 
+	// Positive: spoken HTML/SSML markup phrases
+	leaked, terms = DetectTagLeak("This message is very important today.", "This message is less than B, greater than very less than by B greater than important today.")
+	if !leaked {
+		t.Fatalf("expected HTML markup leak detection")
+	}
+	wantHTML := []string{"greater than", "less than"}
+	if !reflect.DeepEqual(terms, wantHTML) {
+		t.Fatalf("got terms=%v want %v", terms, wantHTML)
+	}
+
 	// Negative: legitimate word in expectedText must not false-positive
 	leaked, terms = DetectTagLeak("I am happy today", "I am happy today.")
 	if leaked || len(terms) != 0 {
